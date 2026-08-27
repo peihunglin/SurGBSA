@@ -5,6 +5,8 @@
 #
 # All rights reserved.
 ################################################################################
+# CPU/Gloo patch for torchrun on CPU-only systems (SpacemiT K3 compatible).
+# CUDA/NCCL/GradScaler assumptions removed; training logic otherwise retained.
 import socket
 
 host = socket.gethostname()
@@ -29,15 +31,31 @@ from torch.utils.data.distributed import DistributedSampler
 from torch.utils.data import DataLoader, ConcatDataset
 from datetime import timedelta
 from scipy.stats import pearsonr
-from sur_gbsa.ProtMD.egnn import EGNN_Network, Classifier, Regressor
-from sur_gbsa.test import run_eval
-from sur_gbsa.data_utils import filter_collate_fn, get_train_val_test_datasets
 from sur_gbsa.ProtMD.egnn import EGNN_Network
+from sur_gbsa.ProtMD.egnn.utils import Classifier
+#from sur_gbsa.test import run_eval
+from sur_gbsa.data_utils import filter_collate_fn, get_train_val_test_datasets
 from sur_gbsa.ProtMD.utils.utils import Logger, set_seed
-from sur_gbsa.distributed_utils import distributed_gather, get_gpu_partition_mode
+#from sur_gbsa.distributed_utils import distributed_gather, get_gpu_partition_mode
 from sur_gbsa import PBSA_DATASET_LIST, GBSA_DATASET_LIST, FINETUNE_DATASET_LIST
 from bisect import bisect_right
 import warnings
+
+
+class Regressor(torch.nn.Module):
+    """Simple scalar regression head for pooled EGNN embeddings."""
+
+    def __init__(self, dim, dropout=0.1):
+        super().__init__()
+        self.out = torch.nn.Sequential(
+            torch.nn.Linear(dim, dim),
+            torch.nn.ReLU(),
+            torch.nn.Dropout(p=dropout),
+            torch.nn.Linear(dim, 1),
+        )
+
+    def forward(self, x):
+        return self.out(x).squeeze(-1)
 
 # Suppress the specific DDP warning
 warnings.filterwarnings(
@@ -45,8 +63,8 @@ warnings.filterwarnings(
 )
 
 
-DEV_IDS = list(range(torch.cuda.device_count()))
-world_size = len(DEV_IDS)
+# CPU/Gloo port: WORLD_SIZE is supplied by torchrun.
+world_size = None
 
 import torch
 import torch.distributed as dist
@@ -59,12 +77,12 @@ def gather_to_rank0(obj):
 
     # Serialize the object to bytes and convert to torch.uint8 tensor
     serialized = pickle.dumps(obj)
-    byte_tensor = torch.tensor(list(serialized), dtype=torch.uint8, device="cuda")
-    local_size = torch.tensor([byte_tensor.numel()], dtype=torch.int64, device="cuda")
+    byte_tensor = torch.tensor(list(serialized), dtype=torch.uint8, device="cpu")
+    local_size = torch.tensor([byte_tensor.numel()], dtype=torch.int64, device="cpu")
 
     # Gather sizes on rank 0
     size_list = (
-        [torch.zeros(1, dtype=torch.int64, device="cuda") for _ in range(world_size)]
+        [torch.zeros(1, dtype=torch.int64, device="cpu") for _ in range(world_size)]
         if rank == 0
         else None
     )
@@ -74,9 +92,9 @@ def gather_to_rank0(obj):
     if rank == 0:
         max_size = max(s.item() for s in size_list)
     else:
-        max_size = torch.tensor([0], dtype=torch.int64, device="cuda")
+        max_size = torch.tensor([0], dtype=torch.int64, device="cpu")
     max_size = (
-        torch.tensor([max_size], dtype=torch.int64, device="cuda")
+        torch.tensor([max_size], dtype=torch.int64, device="cpu")
         if rank == 0
         else max_size
     )
@@ -84,13 +102,13 @@ def gather_to_rank0(obj):
     max_size = max_size.item()
 
     # Pad byte tensor
-    padded = torch.zeros(max_size, dtype=torch.uint8, device="cuda")
+    padded = torch.zeros(max_size, dtype=torch.uint8, device="cpu")
     padded[: byte_tensor.numel()] = byte_tensor
 
     # Gather padded tensors
     gathered = (
         [
-            torch.zeros(max_size, dtype=torch.uint8, device="cuda")
+            torch.zeros(max_size, dtype=torch.uint8, device="cpu")
             for _ in range(world_size)
         ]
         if rank == 0
@@ -108,58 +126,45 @@ def gather_to_rank0(obj):
 
 
 def main():
-    rank = None
-    current_device = 0 # each process sees a single GPU available
-
-    
-    gpus_per_node = 4
-    
-
-
-
     timeout = timedelta(minutes=60)
-    if "tuo" in host:
-        world_size = int(os.environ["FLUX_JOB_SIZE"])
-        rank = int(os.environ["FLUX_TASK_RANK"])
-        local_rank = int(rank % gpus_per_node)
 
-        print(f"{socket.gethostname()}: FLUX_JOB_SIZE: {os.environ['FLUX_JOB_SIZE']}\tFLUX_TASK_RANK: {os.environ['FLUX_TASK_RANK']}, world_size: {world_size}, rank: {rank}, local_rank:{local_rank}, current_device: {current_device}")
-        dist.init_process_group(
-            backend="nccl",
-            init_method="env://",
-            world_size=world_size,
-            rank=rank,
-            # timeout=timedelta(minutes=30)
-            device_id=current_device,
-            timeout=timeout,
+    required_env = ("RANK", "LOCAL_RANK", "WORLD_SIZE")
+    missing_env = [name for name in required_env if name not in os.environ]
+    if missing_env:
+        raise RuntimeError(
+            "Launch this CPU-distributed version with torchrun. "
+            f"Missing environment variables: {', '.join(missing_env)}"
         )
-    elif "matrix" in host:
 
-        world_size = int(os.environ["SLURM_NTASKS"])
-        rank = int(os.environ["SLURM_PROCID"])
-        local_rank = int(rank % gpus_per_node)
+    rank = int(os.environ["RANK"])
+    local_rank = int(os.environ["LOCAL_RANK"])
+    world_size = int(os.environ["WORLD_SIZE"])
+    current_device = torch.device("cpu")
 
-        torch.cuda.set_device(0)
+    if not dist.is_available():
+        raise RuntimeError("torch.distributed is not available")
+    if not dist.is_gloo_available():
+        raise RuntimeError("Gloo backend is not available in this PyTorch build")
 
-        dist.init_process_group(
-            backend="nccl",
-            init_method="env://",
-            world_size=world_size,
-            rank=rank,
-            timeout=timeout,
-        )
+    dist.init_process_group(
+        backend="gloo",
+        init_method="env://",
+        world_size=world_size,
+        rank=rank,
+        timeout=timeout,
+    )
+
     if rank == 0:
-
-        print(f"torch version: {torch.__version__}")
+        print(f"torch version: {torch.__version__}", flush=True)
         print(
-            f"world size: {world_size}, global rank: {rank}, local rank: {local_rank}, current_device: {current_device}"
+            f"CPU/Gloo distributed: world_size={world_size}, "
+            f"rank={rank}, local_rank={local_rank}, device={current_device}",
+            flush=True,
         )
 
+    # CPU float32 training: no CUDA AMP GradScaler.
+    # Retained only as a checkpoint-format placeholder.
     scaler = None
-    if "tuo" in host:
-        scaler = torch.amp.GradScaler(enabled=True)
-    else:
-        scaler = torch.cuda.amp.GradScaler(enabled=True)
 
     dataset_list = PBSA_DATASET_LIST + GBSA_DATASET_LIST + FINETUNE_DATASET_LIST
     import argparse
@@ -305,7 +310,7 @@ def main():
             print(f"loading weights from {pretrain_path}")
         checkpoint = torch.load(
             pretrain_path,
-            map_location=f"cuda:{torch.cuda.current_device()}",
+            map_location=current_device,
             weights_only=False,
         )
         scratch = False
@@ -410,7 +415,7 @@ def main():
 
 
     # Step 3: NOW create the Logger (directory exists)
-    log = Logger(ckpt_root_dir, f"main.log", rank=rank)
+    log = Logger(str(ckpt_root_dir) + "/", f"main-rank{rank}.log")
     writer = SummaryWriter(ckpt_root_dir) if rank == 0 else None
 
     if rank == 0:
@@ -444,8 +449,13 @@ def main():
     # scratch = True
     # baseline_model = False
 
-    lr_per_gpu = args.lr / world_size  # scale the learning according to number of GPUs
-    batch_size_per_gpu = int(args.batch_size / world_size)
+    # Preserve upstream global LR/batch semantics, divided per DDP process.
+    lr_per_gpu = args.lr / world_size
+    batch_size_per_gpu = args.batch_size // world_size
+    if batch_size_per_gpu < 1:
+        raise ValueError(
+            f"--batch_size ({args.batch_size}) must be >= WORLD_SIZE ({world_size})"
+        )
 
 
     # log = Logger(ckpt_root_dir, f"main.log", rank=rank)
@@ -463,6 +473,7 @@ def main():
         # 1, (os.cpu_count() // gpus_per_node) - 3
     # )  # # minus three to reserve the validation, test, and final output eval loop workers
 
+    print("DATASETS:", type(train_dataset), type(val_dataset), type(test_dataset), flush=True)
     print(len(train_dataset), len(val_dataset), len(test_dataset))
 
     # import pdb; pdb.set_trace()
@@ -474,7 +485,7 @@ def main():
         num_workers=num_workers_train,
         collate_fn=filter_collate_fn,
         sampler=train_sampler,
-        pin_memory=True,
+        pin_memory=False,
         persistent_workers=True if num_workers_train > 0 else False,
     )
 
@@ -566,7 +577,11 @@ def main():
     # )
     # Around line 480-495, replace encoder initialization:
 
-    encoder = EGNN_Network(
+    # Build the base EGNN configuration first.  Do not pass residue-feature
+    # keywords at all for the normal (non-residue) model: EGNN_Network forwards
+    # unknown **kwargs to the inner EGNN layers, whose constructor does not
+    # accept num_residue_tokens/residue_dim.
+    encoder_kwargs = dict(
         num_tokens=ckpt_args.tokens,
         dim=ckpt_args.dim,
         depth=ckpt_args.depth,
@@ -576,9 +591,18 @@ def main():
         norm_coors=True,
         coor_weights_clamp_value=2.0,
         aggregate=False,
-        num_residue_tokens=22 if args.use_residue_features else None,  # NEW: Conditional
-        residue_dim=32 if args.use_residue_features else None,  # NEW: Conditional
     )
+
+    # Only add these options when residue features are explicitly requested.
+    # A residue-feature run also requires an EGNN_Network implementation that
+    # consumes these arguments instead of forwarding them to EGNN.
+    if args.use_residue_features:
+        encoder_kwargs.update(
+            num_residue_tokens=22,
+            residue_dim=32,
+        )
+
+    encoder = EGNN_Network(**encoder_kwargs)
 
     encoder.to(current_device)
 
@@ -607,14 +631,12 @@ def main():
         # Wrap encoder in DDP for distributed training
         model["encoder"] = DDP(
             encoder.to(current_device),
-            device_ids=[current_device],
             find_unused_parameters=find_unused_parameters,
         )
 
     # Always wrap trainable head in DDP
     model["finetune"] = DDP(
         Regressor(ckpt_args.dim).to(current_device),
-        device_ids=[current_device],
         find_unused_parameters=find_unused_parameters,
     )
 
@@ -683,14 +705,14 @@ def main():
     if resume_path.exists():
         if rank == 0:
             print(f"resuming training from {resume_path}")
-        checkpoint = torch.load(resume_path, weights_only=False)
+        checkpoint = torch.load(resume_path, map_location=current_device, weights_only=False)
         model.load_state_dict(checkpoint["model"])
         resume_epoch = checkpoint["resume_epoch"]
         best_epoch = checkpoint["best_epoch"]
         global_step = checkpoint["global_step"]
 
         optimizer.load_state_dict(checkpoint["optimizer"])
-        scaler.load_state_dict(checkpoint["scaler"])
+        # No GradScaler state on CPU.
 
         if rank == 0:
             print(
@@ -734,9 +756,7 @@ def main():
                     else:
 
                         if batch_idx % 10 == 0 and args.verbose:
-                            allocated = torch.cuda.memory_allocated() / 1e9
-                            reserved = torch.cuda.memory_reserved() / 1e9
-                            print(f"Batch {batch_idx}: Allocated {allocated:.2f}GB, Reserved {reserved:.2f}GB")
+                            print(f"Rank {rank}, batch {batch_idx}")
                             print(f"x.shape: {batch[0].shape}, y.shape: {batch[2].shape}")
 
 
@@ -774,9 +794,8 @@ def main():
 
 
                         loss += loss_batch.item()
-                        scaler.scale(loss_batch).backward()
-                        scaler.step(optimizer)
-                        scaler.update()
+                        loss_batch.backward()
+                        optimizer.step()
 
                         t2 = time()
 
@@ -847,7 +866,7 @@ def main():
                             {
                                 "model": best_model.state_dict(),
                                 "optimizer": optimizer.state_dict(),
-                                "scaler": scaler.state_dict(),
+                                "scaler": None,
                                 "best_epoch": best_epoch,
                                 "best_metric": best_metric,
                                 "save_epoch": epoch,
@@ -869,7 +888,7 @@ def main():
                         {
                             "model": model.state_dict(),
                             "optimizer": optimizer.state_dict(),
-                            "scaler": scaler.state_dict(),
+                            "scaler": None,
                             "best_epoch": best_epoch,
                             "best_metric": best_metric,
                             "save_epoch": epoch,
